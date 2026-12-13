@@ -16,6 +16,8 @@
 
 package com.android.providers.telephony;
 
+import static com.android.providers.telephony.ContentValuesSanitizer.normalizeKeys;
+
 import android.annotation.NonNull;
 import android.app.AppOpsManager;
 import android.content.BroadcastReceiver;
@@ -50,7 +52,6 @@ import android.provider.Telephony.Mms.Rate;
 import android.provider.Telephony.MmsSms;
 import android.provider.Telephony.ReadRestriction;
 import android.provider.Telephony.Threads;
-import android.support.v4.content.FileProvider;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.telephony.MessageUpgradeController;
@@ -65,21 +66,12 @@ import com.android.internal.telephony.flags.Flags;
 import com.android.internal.telephony.metrics.ReadRestrictionStatsLogger;
 import com.android.internal.telephony.util.TelephonyUtils;
 
-import com.google.android.mms.MmsException;
-import com.google.android.mms.pdu.GenericPdu;
-import com.google.android.mms.pdu.PduComposer;
-import com.google.android.mms.pdu.RetrieveConf;
 import com.google.android.mms.pdu.PduHeaders;
-import com.google.android.mms.pdu.PduPersister;
-import com.google.android.mms.pdu.PduParser;
-import com.google.android.mms.pdu.SendReq;
 import com.google.android.mms.util.DownloadDrmHelper;
 
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
-import java.util.HashSet;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -162,15 +154,6 @@ public class MmsProvider extends ContentProvider {
 
     // The name of parts directory. The full dir is "app_parts".
     static final String PARTS_DIR_NAME = "parts";
-    static final String COLUMN_PDU_PATH = "pdu_path";
-
-    private static final int MAX_FILE_NAME_LENGTH = 30;
-
-    private final static String[] PDU_COLUMNS = new String[] {
-        "_id",
-        "pdu_path",
-        "pdu_data"
-    };
 
     private ProviderUtilWrapper providerUtilWrapper = new ProviderUtilWrapper();
 
@@ -218,59 +201,7 @@ public class MmsProvider extends ContentProvider {
      * @return the table/view name of the mms data
      */
     public static String getPduTable(boolean accessRestricted) {
-        if (Flags.secureAccessToRestrictedRcsMessages()) {
-            return accessRestricted ? VIEW_PDU_RESTRICTED : VIEW_PDU_ALL;
-        }
-        return accessRestricted ? VIEW_PDU_RESTRICTED : TABLE_PDU;
-    }
-
-    private byte[] getPduDataFromDB(int msgId, int msgType) {
-        Uri uri = ContentUris.withAppendedId(Mms.CONTENT_URI, msgId);
-        PduPersister persister = PduPersister.getPduPersister(getContext());
-        byte[] mmsData = null;
-        try {
-            if (Mms.MESSAGE_BOX_INBOX == msgType
-                    || Mms.MESSAGE_BOX_SENT == msgType) {
-                GenericPdu pdu = persister.load(uri);
-                if (pdu != null) {
-                    mmsData = new PduComposer(getContext(), pdu).make();
-                }
-            }
-        } catch (MmsException e) {
-            Log.e(TAG, "MmsException   e=" + e);
-        }
-        return mmsData;
-    }
-
-    private Cursor getPdus(int itemCount, int dataCount, String[] data) {
-        MatrixCursor cursor = new MatrixCursor(PDU_COLUMNS, 1);
-        long token = Binder.clearCallingIdentity();
-        SQLiteDatabase db = mOpenHelper.getReadableDatabase();
-        db.beginTransaction();
-        try {
-            for (int i = 0; i < dataCount; i++) {
-                int msgId = Integer.parseInt(data[i * itemCount]);
-                int msgType = Integer.parseInt(data[i * itemCount + 1]);
-                String pduPath = data[i * itemCount + 2];
-                byte[] pduData = getPduDataFromDB(msgId, msgType);
-                if (pduData == null || pduData.length == 0) {
-                    Log.e(TAG, "can't get msgId:" + msgId + " pdu data.");
-                    continue;
-                }
-                Object[] row = new Object[3];
-                row[0] = msgId;
-                row[1] = pduPath;
-                row[2] = pduData;
-                cursor.addRow(row);
-            }
-            db.setTransactionSuccessful();
-        } catch (Exception e) {
-            Log.e(TAG, "Exception  e =", e);
-        } finally {
-            Binder.restoreCallingIdentity(token);
-            db.endTransaction();
-        }
-        return cursor;
+        return accessRestricted ? VIEW_PDU_RESTRICTED : VIEW_PDU_ALL;
     }
 
     @Override
@@ -278,6 +209,7 @@ public class MmsProvider extends ContentProvider {
             String selection, String[] selectionArgs, String sortOrder) {
         long startTime = SystemClock.elapsedRealtime();
         Cursor cursor = null;
+        boolean success = false;
         try {
             cursor = queryInternal(
                     uri, projection, selection, selectionArgs, sortOrder);
@@ -291,6 +223,7 @@ public class MmsProvider extends ContentProvider {
                     ProviderMetricsLogger.TARGET_URI_MMS,
                     startTime,
                     count);
+            success = true;
         } catch (SQLiteDatabaseLockedException e) { // Lock
             ProviderMetricsLogger.logDbLockContention(getContext(),
                     ProviderMetricsLogger.OPERATION_QUERY, ProviderMetricsLogger.TARGET_URI_MMS);
@@ -299,6 +232,11 @@ public class MmsProvider extends ContentProvider {
             Log.e("ProviderMetrics", "Database operation failed", e);
             ProviderUtil.logRunningTelephonyProviderProcesses(getContext());
             throw e;
+        } finally {
+            if (!success && cursor != null) {
+                cursor.close();
+                cursor = null;
+            }
         }
         return cursor;
     }
@@ -322,9 +260,7 @@ public class MmsProvider extends ContentProvider {
             SqlQueryChecker.checkQueryParametersForSubqueries(projection, selection, sortOrder);
         }
 
-        if (Flags.secureAccessToRestrictedRcsMessages()) {
-            SqlQueryChecker.checkQueryForForbiddenColumns(projection, selection, sortOrder, TAG);
-        }
+        SqlQueryChecker.checkQueryForForbiddenColumns(projection, selection, sortOrder, TAG);
 
         final boolean canReadRestrictedMessages = providerUtilWrapper.canReadRestrictedMessages(
                 getContext(), getCallingPackage(), callerUid);
@@ -354,8 +290,7 @@ public class MmsProvider extends ContentProvider {
             Log.v(TAG, "Query uri=" + uri + ", match=" + match);
         }
 
-        if (Flags.secureAccessToRestrictedRcsMessages()
-                && isAccessingPotentiallyRestrictedMessages(match)) {
+        if (isAccessingPotentiallyRestrictedMessages(match)) {
             ReadRestrictionStatsLogger.getInstance().onRestrictedMessagesQueried(
                     ReadRestrictionStatsLogger.ContentProvider.MMS, callerUid,
                     canReadRestrictedMessages);
@@ -389,14 +324,8 @@ public class MmsProvider extends ContentProvider {
             case MMS_DRAFTS_ID:
             case MMS_OUTBOX_ID:
                 constructQueryForAllMms(qb, pduTable, canReadRestrictedMessages);
-                if (Flags.secureAccessToRestrictedRcsMessages()) {
-                    qb.appendWhereStandalone(Mms._ID + "=" + uri.getPathSegments().get(1));
-                    qb.appendWhereStandalone(Mms.MESSAGE_BOX + "=" + getMessageBoxByMatch(match));
-                } else {
-                    qb.appendWhere(Mms._ID + "=" + uri.getPathSegments().get(1));
-                    qb.appendWhere(" AND " + Mms.MESSAGE_BOX + "="
-                            + getMessageBoxByMatch(match));
-                }
+                qb.appendWhereStandalone(Mms._ID + "=" + uri.getPathSegments().get(1));
+                qb.appendWhereStandalone(Mms.MESSAGE_BOX + "=" + getMessageBoxByMatch(match));
                 break;
             case MMS_ALL_PART:
                 constructQueryForPartTable(qb, pduTable, canReadRestrictedMessages);
@@ -430,19 +359,6 @@ public class MmsProvider extends ContentProvider {
             case MMS_THREADS:
                 constructQueryForMmsThreads(qb, pduTable, canReadRestrictedMessages);
                 break;
-            case MMS_GET_PDU:
-                int itemCount = Integer.parseInt(uri.getQueryParameter("item_count"));
-                int dataCount = Integer.parseInt(uri.getQueryParameter("data_count"));
-                String split = uri.getQueryParameter("data_split");
-                String[] data = null;
-                if (!TextUtils.isEmpty(uri.getQueryParameter("data"))) {
-                    data = uri.getQueryParameter("data").split(split);
-                    Log.d(TAG, "data.length :" + data.length);
-                    return getPdus(itemCount, dataCount, data);
-                } else {
-                    Log.e(TAG, "MMS get pdu date return null");
-                    return null;
-                }
             default:
                 Log.e(TAG, "query: invalid request: " + uri);
                 return null;
@@ -503,11 +419,7 @@ public class MmsProvider extends ContentProvider {
 
 
     private static void appendWhere(SQLiteQueryBuilder qb, String where) {
-        if (Flags.secureAccessToRestrictedRcsMessages()) {
-            qb.appendWhereStandalone(where);
-        } else {
-            qb.appendWhere(where);
-        }
+        qb.appendWhereStandalone(where);
     }
 
     /**
@@ -556,8 +468,7 @@ public class MmsProvider extends ContentProvider {
                 WHERE T.id1 = ?;
                 */
             final String readRestrictionColumnQuery =
-                    Flags.secureAccessToRestrictedRcsMessages()
-                        ? "ifnull(P1.restricted, 0) AS restricted, " : "";
+                    "ifnull(P1.restricted, 0) AS restricted, ";
             qb.setTables(TABLE_ADDR + " INNER JOIN "
                     + "(SELECT P1._id AS id1, P2._id AS id2, P3._id AS id3, "
                     + readRestrictionColumnQuery
@@ -600,13 +511,8 @@ public class MmsProvider extends ContentProvider {
             WHERE pdu._id = messageId AND addr.type = 151
         */
         qb.setTables(TABLE_ADDR);
-        if(Flags.secureAccessToRestrictedRcsMessages()) {
-            qb.appendWhereStandalone(pduTable + "._id = " + uri.getLastPathSegment());
-            qb.appendWhereStandalone(TABLE_ADDR + ".type = " + PduHeaders.TO);
-        } else {
-            qb.appendWhere(pduTable + "._id = " + uri.getLastPathSegment());
-            qb.appendWhere(" AND " + TABLE_ADDR + ".type = " + PduHeaders.TO);
-        }
+        qb.appendWhereStandalone(pduTable + "._id = " + uri.getLastPathSegment());
+        qb.appendWhereStandalone(TABLE_ADDR + ".type = " + PduHeaders.TO);
         String joinAssignmentClause = pduTable + "._id = " + TABLE_ADDR + ".msg_id";
         ReadRestriction.appendRestrictedToQuery(qb, joinAssignmentClause, pduTable,
             canReadRestrictedMessages);
@@ -622,11 +528,9 @@ public class MmsProvider extends ContentProvider {
     private void constructQueryForPartTable(SQLiteQueryBuilder qb, String pduTable,
         boolean canReadRestrictedMessages) {
         qb.setTables(TABLE_PART);
-        if (Flags.secureAccessToRestrictedRcsMessages()) {
-            final String joinAssignmentClause = pduTable + "._id=" + TABLE_PART + ".mid";
-            ReadRestriction.appendRestrictedToQuery(qb, joinAssignmentClause, pduTable,
-                canReadRestrictedMessages);
-        }
+        final String joinAssignmentClause = pduTable + "._id=" + TABLE_PART + ".mid";
+        ReadRestriction.appendRestrictedToQuery(qb, joinAssignmentClause, pduTable,
+            canReadRestrictedMessages);
     }
 
     /**
@@ -652,11 +556,9 @@ public class MmsProvider extends ContentProvider {
     private void constructQueryForAddressTable(SQLiteQueryBuilder qb, String pduTable,
         boolean canReadRestrictedMessages) {
         qb.setTables(TABLE_ADDR);
-        if (Flags.secureAccessToRestrictedRcsMessages()) {
-            final String joinAssignmentClause = pduTable + "._id=" + TABLE_ADDR + ".msg_id";
-            ReadRestriction.appendRestrictedToQuery(qb, joinAssignmentClause, pduTable,
-                canReadRestrictedMessages);
-        }
+        final String joinAssignmentClause = pduTable + "._id=" + TABLE_ADDR + ".msg_id";
+        ReadRestriction.appendRestrictedToQuery(qb, joinAssignmentClause, pduTable,
+            canReadRestrictedMessages);
     }
 
     /**
@@ -732,125 +634,10 @@ public class MmsProvider extends ContentProvider {
         }
     }
 
-    private byte[] getPduDataFromFile(String pduPath, String authority) {
-        FileInputStream fileInputStream = null;
-        byte[] data = null;
-        try {
-            Uri fileUri = FileProvider.getUriForFile(getContext(), authority, new File(pduPath));
-            ParcelFileDescriptor parcelFileDescriptor =
-                    getContext().getContentResolver().openFileDescriptor(fileUri, "r");
-            fileInputStream = new FileInputStream(parcelFileDescriptor.getFileDescriptor());
-            data = new byte[fileInputStream.available()];
-            fileInputStream.read(data);
-        } catch (Exception e) {
-            Log.e(TAG, "read file exception :", e);
-        } finally {
-            try {
-                if (fileInputStream != null) {
-                    fileInputStream.close();
-                }
-            } catch (Exception e) {
-                Log.e(TAG, "close file stream exception :", e);
-            }
-        }
-        return data;
-    }
-
-    private Uri restorePduFile(Uri uri, String pduPath, String authority) {
-        Uri msgUri = null;
-        if (uri == null || TextUtils.isEmpty(pduPath) || TextUtils.isEmpty(authority)) {
-            return null;
-        }
-
-        try {
-            byte[] pduData = getPduDataFromFile(pduPath, authority);
-            PduPersister pduPersister = PduPersister.getPduPersister(getContext());
-            if (pduData != null && pduData.length > 0) {
-                if (Mms.Sent.CONTENT_URI.equals(uri)
-                        || Mms.Inbox.CONTENT_URI.equals(uri)) {
-                    GenericPdu pdu = new PduParser(pduData, true).parse();
-                    msgUri = pduPersister.persist(
-                            pdu, uri, true, false, null);
-                } else {
-                    Log.e(TAG,"Unsupported uri :" + uri);
-                }
-            }
-        } catch (MmsException e) {
-            Log.e(TAG, "MmsException: ", e);
-        }
-        return msgUri;
-    }
-
-    private String getPduPath(String dir, ContentValues values) {
-        if (dir != null && values != null && values.containsKey(COLUMN_PDU_PATH)) {
-            String path = values.getAsString(COLUMN_PDU_PATH);
-            if (!TextUtils.isEmpty(path)) {
-                return dir + "/" + path;
-            }
-        }
-        return null;
-    }
-
-    private int restoreMms(Uri uri, ContentValues values, String dir, String authority) {
-        int count = 0;
-        Uri msgUri = restorePduFile(uri, getPduPath(dir, values), authority);
-        if (msgUri != null) {
-            String selection = Mms._ID + "=" + msgUri.getLastPathSegment();
-            values.remove(COLUMN_PDU_PATH);
-            ContentValues finalValues = new ContentValues(values);
-            // now only support bulkInsert pdu table.
-            SQLiteDatabase db = mOpenHelper.getWritableDatabase();
-            count = db.update(TABLE_PDU, finalValues, selection, null);
-        }
-        return count;
-    }
-
-    @Override
-    public int bulkInsert(Uri uri, ContentValues[] values) {
-        String dir = uri.getQueryParameter("restore_dir");
-        String authority = uri.getQueryParameter("authorities");
-        if (TextUtils.isEmpty(dir)) {
-            return super.bulkInsert(uri, values);
-        }
-
-        Uri insertUri = null;
-        int match = sURLMatcher.match(uri);
-        switch (match) {
-            case MMS_INBOX:
-                insertUri = Mms.Inbox.CONTENT_URI;
-                break;
-            case MMS_SENT:
-                insertUri = Mms.Sent.CONTENT_URI;
-                break;
-            default:
-                return 0;
-        }
-
-        long token = Binder.clearCallingIdentity();
-        int count = 0;
-        SQLiteDatabase db = mOpenHelper.getWritableDatabase();
-        db.beginTransaction();
-        try {
-            for (ContentValues value : values) {
-                count += restoreMms(insertUri, value, dir, authority);
-            }
-
-            Log.d(TAG, "bulkInsert  request count: " + values.length
-                    + " successfully count : " + count);
-            if (count == values.length) {
-                db.setTransactionSuccessful();
-            }
-            return count;
-        } finally {
-            db.endTransaction();
-            Binder.restoreCallingIdentity(token);
-        }
-    }
-
-
     @Override
     public Uri insert(Uri uri, ContentValues values) {
         long startTime = SystemClock.elapsedRealtime();
+        values = normalizeKeys(values);
         Uri result = null;
         try {
             result = insertInternal(uri, values);
@@ -954,18 +741,21 @@ public class MmsProvider extends ContentProvider {
         if (values.containsKey(Telephony.Sms.SUBSCRIPTION_ID)) {
             subId = values.getAsInteger(Telephony.Sms.SUBSCRIPTION_ID);
         } else {
-            // TODO (b/256992531): Currently, one sim card is set as default sms subId in work
-            //  profile. Default sms subId should be updated based on user pref.
-            subId = SmsManager.getDefaultSmsSubscriptionId();
+            long token = Binder.clearCallingIdentity();
+            try {
+                subId = SmsManager.getDefaultSmsSubscriptionId();
+            } finally {
+                Binder.restoreCallingIdentity(token);
+            }
             if (SubscriptionManager.isValidSubscriptionId(subId)) {
                 values.put(Telephony.Sms.SUBSCRIPTION_ID, subId);
             }
         }
 
-        if (!ProviderUtil.allowInteractingWithEntryOfSubscription(
-                getContext(), subId, callerUserHandle)) {
-            TelephonyUtils.showSwitchToManagedProfileDialogIfAppropriate(
-                    getContext(), subId, callerUid, callerPkg);
+        if (!ProviderUtil.allowInteractingWithEntryOfSubscription(getContext(), subId,
+                callerUserHandle)) {
+            TelephonyUtils.showSwitchToManagedProfileDialogIfAppropriate(getContext(), subId,
+                    callerUid, callerPkg);
             return null;
         }
 
@@ -980,12 +770,10 @@ public class MmsProvider extends ContentProvider {
             // missed some significant keys?
             finalValues = new ContentValues(values);
 
-            if (Flags.secureAccessToRestrictedRcsMessages()) {
-                final boolean canWriteRestrictedMessages = ProviderUtil.canWriteRestrictedMessages(
-                        getContext(), callerPkg, callerUid);
-                ReadRestriction.setReadRestrictionValueOnInsert(getContext(), finalValues,
-                        callerPkg, canWriteRestrictedMessages);
-            }
+            final boolean canWriteRestrictedMessages = ProviderUtil.canWriteRestrictedMessages(
+                    getContext(), callerPkg, callerUid);
+            ReadRestriction.setReadRestrictionValueOnInsert(getContext(), finalValues,
+                    callerPkg, canWriteRestrictedMessages);
 
             long timeInMillis = System.currentTimeMillis();
 
@@ -1007,8 +795,15 @@ public class MmsProvider extends ContentProvider {
             String address = values.getAsString(CanonicalAddressesColumns.ADDRESS);
 
             if (((threadId == null) || (threadId == 0)) && (!TextUtils.isEmpty(address))) {
-                finalValues.put(Mms.THREAD_ID, Threads.getOrCreateThreadId(getContext(), address));
+                long token = Binder.clearCallingIdentity();
+                try {
+                    finalValues.put(Mms.THREAD_ID,
+                            Threads.getOrCreateThreadId(getContext(), address));
+                } finally {
+                    Binder.restoreCallingIdentity(token);
+                }
             }
+            finalValues.remove(CanonicalAddressesColumns.ADDRESS);
 
             if (ProviderUtil.shouldSetCreator(finalValues, callerUid)) {
                 // Only SYSTEM or PHONE can set CREATOR
@@ -1026,7 +821,11 @@ public class MmsProvider extends ContentProvider {
                 return null;
             }
 
-            if (Flags.secureAccessToRestrictedRcsMessages() && table == TABLE_PDU) {
+            // Delete any orphaned parts that might exist with this ID
+            deleteParts(getContext(), db, Part.MSG_ID + " = ?",
+                    new String[] { String.valueOf(rowId) });
+
+            if (table == TABLE_PDU) {
                 ReadRestrictionStatsLogger.getInstance().onMessageInserted(
                     ReadRestrictionStatsLogger.ContentProvider.MMS,
                     callerUid, ProviderUtil.isMessageReadRestricted(finalValues));
@@ -1232,15 +1031,6 @@ public class MmsProvider extends ContentProvider {
         return res;
     }
 
-    private String getFileName(String fileLocation) {
-        File f = new File(fileLocation);
-        String fileName = f.getName();
-        if (fileName.length() >= MAX_FILE_NAME_LENGTH) {
-            fileName = fileName.substring(0, MAX_FILE_NAME_LENGTH);
-        }
-        return fileName;
-    }
-
     private int getMessageBoxByMatch(int match) {
         switch (match) {
             case MMS_INBOX_ID:
@@ -1289,6 +1079,12 @@ public class MmsProvider extends ContentProvider {
     /** Internal implementation of the database operation. */
     public int deleteInternal(Uri uri, String selection,
             String[] selectionArgs) {
+        try {
+            SqlQueryChecker.checkSelection(selection);
+        } catch (IllegalArgumentException e) {
+            Log.w(TAG, "Delete rejected: " + e.getMessage());
+            return 0;
+        }
         final UserHandle callerUserHandle = Binder.getCallingUserHandle();
         int match = sURLMatcher.match(uri);
         if (LOCAL_LOGV) {
@@ -1297,10 +1093,8 @@ public class MmsProvider extends ContentProvider {
 
         // The delete operation is already restricted to WRITE_SMS permission, so we don't need
         // further restriction for deleting restricted messages.
-        if (Flags.secureAccessToRestrictedRcsMessages()) {
-            SqlQueryChecker.checkQueryForForbiddenColumns(/* projection= */ null, selection,
-                    /* sortOrder= */ null, TAG);
-        }
+        SqlQueryChecker.checkQueryForForbiddenColumns(/* projection= */ null, selection,
+                /* sortOrder= */ null, TAG);
 
         String table, extraSelection = null;
         boolean notify = false;
@@ -1381,8 +1175,6 @@ public class MmsProvider extends ContentProvider {
             deletedRows = deleteMessages(context, db, finalSelection,
                                          selectionArgs, uri);
         } else if (TABLE_PART.equals(table)) {
-            cleanUpWords(db);
-            updateHasAttachment(db);
             deletedRows = deleteParts(context, db, finalSelection, selectionArgs);
         } else if (TABLE_DRM.equals(table)) {
             deletedRows = deleteTempDrmData(context, db, finalSelection, selectionArgs);
@@ -1398,13 +1190,12 @@ public class MmsProvider extends ContentProvider {
 
     static int deleteMessages(Context context, SQLiteDatabase db,
             String selection, String[] selectionArgs, Uri uri) {
-        Cursor cursor = db.query(TABLE_PDU, new String[] { Mms._ID, Mms.THREAD_ID },
+        Cursor cursor = db.query(TABLE_PDU, new String[] { Mms._ID },
                 selection, selectionArgs, null, null, null);
         if (cursor == null) {
             return 0;
         }
 
-        HashSet<Long> threadIds = new HashSet<Long>();
         try {
             if (cursor.getCount() == 0) {
                 return 0;
@@ -1413,18 +1204,12 @@ public class MmsProvider extends ContentProvider {
             while (cursor.moveToNext()) {
                 deleteParts(context, db, Part.MSG_ID + " = ?",
                         new String[] { String.valueOf(cursor.getLong(0)) });
-                threadIds.add(cursor.getLong(1));
             }
-            cleanUpWords(db);
-            updateHasAttachment(db);
         } finally {
             cursor.close();
         }
 
         int count = db.delete(TABLE_PDU, selection, selectionArgs);
-        for (long thread : threadIds) {
-            MmsSmsDatabaseHelper.updateThread(db, thread);
-        }
         if (count > 0) {
             Intent intent = new Intent(Mms.Intents.CONTENT_CHANGED_ACTION);
             intent.putExtra(Mms.Intents.DELETED_CONTENTS, uri);
@@ -1434,18 +1219,6 @@ public class MmsProvider extends ContentProvider {
             context.sendBroadcast(intent);
         }
         return count;
-    }
-
-    private static void cleanUpWords(SQLiteDatabase db) {
-        db.execSQL("DELETE FROM words WHERE source_id not in (select _id from part) AND "
-                + "table_to_use = 2");
-    }
-
-    private static void updateHasAttachment(SQLiteDatabase db) {
-        db.execSQL("UPDATE threads SET has_attachment = CASE "
-                + "(SELECT COUNT(*) FROM part JOIN pdu WHERE part.mid = pdu._id AND "
-                + "pdu.thread_id = threads._id AND part.ct != 'text/plain' "
-                + "AND part.ct != 'application/smil') WHEN 0 THEN 0 ELSE 1 END");
     }
 
     private static int deleteParts(Context context, SQLiteDatabase db, String selection,
@@ -1524,6 +1297,7 @@ public class MmsProvider extends ContentProvider {
     @Override
     public int update(Uri uri, ContentValues values, String selection, String[] selectionArgs) {
         long startTime = SystemClock.elapsedRealtime();
+        values = normalizeKeys(values);
         int result = 0;
         try {
             result = updateInternal(uri, values, selection, selectionArgs);
@@ -1549,6 +1323,12 @@ public class MmsProvider extends ContentProvider {
     /** Internal implementation of the database operation. */
     public int updateInternal(Uri uri, ContentValues values,
             String selection, String[] selectionArgs) {
+        try {
+            SqlQueryChecker.checkSelection(selection);
+        } catch (IllegalArgumentException e) {
+            Log.w(TAG, "Update rejected: " + e.getMessage());
+            return 0;
+        }
         // The _data column is filled internally in MmsProvider, so this check is just to avoid
         // it from being inadvertently set. This is not supposed to be a protection against
         // malicious attack, since sql injection could still be attempted to bypass the check. On
@@ -1557,10 +1337,8 @@ public class MmsProvider extends ContentProvider {
         if (values != null && values.containsKey(Part._DATA)) {
             return 0;
         }
-        if (Flags.secureAccessToRestrictedRcsMessages()) {
-            SqlQueryChecker.checkQueryForForbiddenColumns(/* projection= */ null, selection,
-                    /* sortOrder= */ null, TAG);
-        }
+        SqlQueryChecker.checkQueryForForbiddenColumns(/* projection= */ null, selection,
+                /* sortOrder= */ null, TAG);
         final int callerUid = Binder.getCallingUid();
         final UserHandle callerUserHandle = Binder.getCallingUserHandle();
         final String callerPkg = getCallingPackage();
@@ -1649,12 +1427,11 @@ public class MmsProvider extends ContentProvider {
                 values.remove(Mms.CREATOR);
             }
             finalValues = new ContentValues(values);
-            if (Flags.secureAccessToRestrictedRcsMessages()) {
-                final boolean canWriteRestrictedMessages = ProviderUtil.canWriteRestrictedMessages(
-                        getContext(), callerPkg, callerUid);
-                ReadRestriction.setReadRestrictionValueOnUpdate(finalValues,
-                        canWriteRestrictedMessages);
-            }
+            finalValues.remove(CanonicalAddressesColumns.ADDRESS);
+            final boolean canWriteRestrictedMessages = ProviderUtil.canWriteRestrictedMessages(
+                    getContext(), callerPkg, callerUid);
+            ReadRestriction.setReadRestrictionValueOnUpdate(finalValues,
+                    canWriteRestrictedMessages);
 
             if (msgId != null) {
                 extraSelection = Mms._ID + "=" + msgId;
@@ -1683,8 +1460,7 @@ public class MmsProvider extends ContentProvider {
                     callerPkg + ";MmsProvider.update;" + uri, false);
         }
         int count = 0;
-        if (Flags.secureAccessToRestrictedRcsMessages()
-            && finalValues.containsKey(ReadRestriction.READ_RESTRICTION_COLUMN_NAME)) {
+        if (finalValues.containsKey(ReadRestriction.READ_RESTRICTION_COLUMN_NAME)) {
             count = ReadRestriction.performReadRestrictionDatabaseUpdate(
                 db, table, finalValues, finalSelection, selectionArgs);
             if (count > 0 && !ProviderUtil.isMessageReadRestricted(finalValues)) {
@@ -1871,7 +1647,6 @@ public class MmsProvider extends ContentProvider {
     private static final int MMS_DRM_STORAGE_ID           = 18;
     private static final int MMS_THREADS                  = 19;
     private static final int MMS_PART_RESET_FILE_PERMISSION = 20;
-    private static final int MMS_GET_PDU                  = 21;
 
     private static final UriMatcher
             sURLMatcher = new UriMatcher(UriMatcher.NO_MATCH);
@@ -1898,7 +1673,6 @@ public class MmsProvider extends ContentProvider {
         sURLMatcher.addURI("mms", "drm/#",      MMS_DRM_STORAGE_ID);
         sURLMatcher.addURI("mms", "threads",    MMS_THREADS);
         sURLMatcher.addURI("mms", "resetFilePerm/*",    MMS_PART_RESET_FILE_PERMISSION);
-        sURLMatcher.addURI("mms", "get-pdu",    MMS_GET_PDU);
     }
 
 

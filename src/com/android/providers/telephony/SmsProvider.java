@@ -16,13 +16,9 @@
 
 package com.android.providers.telephony;
 
-import android.Manifest;
-import static android.telephony.SmsMessage.ENCODING_16BIT;
-import static android.telephony.SmsMessage.ENCODING_7BIT;
-import static android.telephony.SmsMessage.ENCODING_UNKNOWN;
-import static android.telephony.SmsMessage.MAX_USER_DATA_BYTES;
-import static android.telephony.SmsMessage.MAX_USER_DATA_SEPTETS;
+import static com.android.providers.telephony.ContentValuesSanitizer.normalizeKeys;
 
+import android.Manifest;
 import android.annotation.NonNull;
 import android.annotation.RequiresPermission;
 import android.app.AppOpsManager;
@@ -57,41 +53,26 @@ import android.provider.Telephony.MmsSms;
 import android.provider.Telephony.ReadRestriction;
 import android.provider.Telephony.Sms;
 import android.provider.Telephony.Threads;
-import android.telephony.PhoneNumberUtils;
 import android.telephony.MessageUpgradeController;
 import android.telephony.SmsManager;
 import android.telephony.SmsMessage;
 import android.telephony.SubscriptionManager;
-import android.telephony.TelephonyManager;
 import android.text.TextUtils;
 import android.util.Log;
 import android.view.textclassifier.TextClassificationManager;
 import android.view.textclassifier.TextClassifier;
 import android.view.textclassifier.TextLinks;
-import java.io.ByteArrayOutputStream;
-import java.io.DataOutputStream;
-import java.io.IOException;
-import java.io.UnsupportedEncodingException;
-import java.text.SimpleDateFormat;
+
 import com.android.internal.annotations.VisibleForTesting;
 import com.android.internal.telephony.SmsApplication;
 import com.android.internal.telephony.TelephonyPermissions;
-import com.android.internal.telephony.metrics.ReadRestrictionStatsLogger;
 import com.android.internal.telephony.flags.Flags;
+import com.android.internal.telephony.metrics.ReadRestrictionStatsLogger;
 import com.android.internal.telephony.util.TelephonyUtils;
 
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
-import java.util.Locale;
-
-import com.android.internal.telephony.EncodeException;
-import com.android.internal.telephony.GsmAlphabet;
-import com.android.internal.telephony.PhoneConstants;
-import com.android.internal.telephony.SmsHeader;
-import com.android.internal.telephony.cdma.sms.BearerData;
-import com.android.internal.telephony.cdma.sms.CdmaSmsAddress;
-import com.android.internal.telephony.cdma.sms.UserData;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -109,7 +90,6 @@ public class SmsProvider extends ContentProvider {
     static final String TABLE_CANONICAL_ADDRESSES = "canonical_addresses";
     static final String TABLE_SR_PENDING = "sr_pending";
     private static final String TABLE_WORDS = "words";
-    private static final String SMS_PRIORITY = "priority";
     /**
      * This view is a proxy for reading from the {@link #TABLE_SMS} table. It contains all the rows
      * in the {@link #TABLE_SMS} table.
@@ -150,7 +130,6 @@ public class SmsProvider extends ContentProvider {
         Sms.SERVICE_CENTER,
         Sms.LOCKED,
         Sms.SUBSCRIPTION_ID,
-        SMS_PRIORITY,
         Sms.ERROR_CODE,
         Sms.CREATOR,
         Sms.SEEN,
@@ -161,16 +140,7 @@ public class SmsProvider extends ContentProvider {
                  ") <> 0 THEN 1 ELSE 0 END AS INTEGER) AS restricted",
     };
 
-    private static final int DELETE_SUCCESS = 1;
-    private static final int DELETE_FAIL = 0;
-    private static final int MESSAGE_ID = 1;
-    private static final int SLOT1 = 0;
-    private static final int SLOT2 = 1;
     private static final Integer ONE = Integer.valueOf(1);
-    private static final int OFFSET_ADDRESS_LENGTH = 0;
-    private static final int OFFSET_TOA = 1;
-    private static final int OFFSET_ADDRESS_VALUE = 2;
-    private static final int TIMESTAMP_LENGTH = 7;  // See TS 23.040 9.2.3.11
 
     private static final String[] CONTACT_QUERY_PROJECTION =
             new String[] { Contacts.Phones.PERSON_ID };
@@ -178,10 +148,6 @@ public class SmsProvider extends ContentProvider {
 
     /** Delete any raw messages or message segments marked deleted that are older than an hour. */
     private static final long RAW_MESSAGE_EXPIRE_AGE_MS = TimeUnit.HOURS.toMillis(1);
-
-    private static final String SMS_BOX_ID = "box_id";
-    private static final String INSERT_SMS_INTO_ICC_SUCCESS = "success";
-    private static final String INSERT_SMS_INTO_ICC_FAIL = "fail";
 
     /**
      * These are the columns that are available when reading SMS
@@ -203,8 +169,7 @@ public class SmsProvider extends ContentProvider {
         "type",                         // depend on getStatusOnIcc
         "locked",                       // Always 0 (false).
         "error_code",                   // Always -1 (NO_ERROR_CODE), previously it was 0 always.
-        "_id",
-        "sub_id"
+        "_id"
     };
     private static final TextClassifier.EntityConfig TC_REQUEST_CONFIG =
             new TextClassifier.EntityConfig.Builder()
@@ -271,10 +236,7 @@ public class SmsProvider extends ContentProvider {
      * @return the table/view name of the "sms" data
      */
     public static String getSmsTable(boolean accessRestricted) {
-        if (Flags.secureAccessToRestrictedRcsMessages()) {
-            return accessRestricted ? VIEW_SMS_RESTRICTED : VIEW_SMS_ALL;
-        }
-        return accessRestricted ? VIEW_SMS_RESTRICTED : TABLE_SMS;
+        return accessRestricted ? VIEW_SMS_RESTRICTED : VIEW_SMS_ALL;
     }
 
     @RequiresPermission(Manifest.permission.INTERACT_ACROSS_USERS)
@@ -283,6 +245,7 @@ public class SmsProvider extends ContentProvider {
             String[] selectionArgs, String sort) {
         long startTime = SystemClock.elapsedRealtime();
         Cursor cursor = null;
+        boolean success = false;
         try {
             cursor = queryInternal(url, projectionIn, selection, selectionArgs, sort);
             int count = 0;
@@ -295,6 +258,7 @@ public class SmsProvider extends ContentProvider {
                     ProviderMetricsLogger.TARGET_URI_SMS,
                     startTime,
                     count);
+            success = true;
         } catch (SQLiteDatabaseLockedException e) { // Lock
             ProviderMetricsLogger.logDbLockContention(getContext(),
                     ProviderMetricsLogger.OPERATION_QUERY, ProviderMetricsLogger.TARGET_URI_SMS);
@@ -303,6 +267,11 @@ public class SmsProvider extends ContentProvider {
             Log.e("ProviderMetrics", "Database operation failed", e);
             ProviderUtil.logRunningTelephonyProviderProcesses(getContext());
             throw e;
+        } finally {
+            if (!success && cursor != null) {
+                cursor.close();
+                cursor = null;
+            }
         }
         return cursor;
     }
@@ -318,11 +287,13 @@ public class SmsProvider extends ContentProvider {
         // caller's identity. Only system, phone or the default sms app can have full access
         // of sms data. For other apps, we present a restricted view which only contains sent
         // or received messages.
-        final boolean accessRestricted =  ProviderUtil.isAccessRestricted(
+        // Check if the caller is a non-privileged app (not system/phone, and not default SMS app)
+        // which has restricted access to the SMS provider.
+        final boolean isNonPrivilegedApp = ProviderUtil.isAccessRestricted(
                 getContext(), getCallingPackage(), callingUid);
-        final String smsTable = getSmsTable(accessRestricted);
+        final String smsTable = getSmsTable(isNonPrivilegedApp);
         SQLiteQueryBuilder qb = new SQLiteQueryBuilder();
-        if (accessRestricted) {
+        if (isNonPrivilegedApp) {
             // Enable strict mode to validate columns against projection map and prevent SQL
             // injection in WHERE clauses.
             qb.setStrict(true);
@@ -332,7 +303,7 @@ public class SmsProvider extends ContentProvider {
         }
 
         // If access is restricted, we don't allow subqueries in the query.
-        if (accessRestricted) {
+        if (isNonPrivilegedApp) {
             try {
                 SqlQueryChecker.checkQueryParametersForSubqueries(projectionIn, selection, sort);
             } catch (IllegalArgumentException e) {
@@ -341,9 +312,7 @@ public class SmsProvider extends ContentProvider {
             }
         }
 
-        if (Flags.secureAccessToRestrictedRcsMessages()) {
-            SqlQueryChecker.checkQueryForForbiddenColumns(projectionIn, selection, sort, TAG);
-        }
+        SqlQueryChecker.checkQueryForForbiddenColumns(projectionIn, selection, sort, TAG);
 
         final boolean canReadRestrictedMessages = ProviderUtil.canReadRestrictedMessages(
                 getContext(), getCallingPackage(), callingUid);
@@ -362,8 +331,7 @@ public class SmsProvider extends ContentProvider {
         // Generate the body of the query.
         int match = sURLMatcher.match(url);
 
-        if (Flags.secureAccessToRestrictedRcsMessages()
-                && isAccessingPotentiallyRestrictedMessages(match)) {
+        if (isAccessingPotentiallyRestrictedMessages(match)) {
             ReadRestrictionStatsLogger.getInstance().onRestrictedMessagesQueried(
                     ReadRestrictionStatsLogger.ContentProvider.SMS, callingUid,
                     canReadRestrictedMessages);
@@ -424,7 +392,7 @@ public class SmsProvider extends ContentProvider {
             case SMS_SENT_ID:
             case SMS_DRAFT_ID:
             case SMS_OUTBOX_ID:
-                constructQueryForAllSms(qb, smsTable, canReadRestrictedMessages);;
+                constructQueryForAllSms(qb, smsTable, canReadRestrictedMessages);
                 appendWhere(qb, "(_id = " + url.getPathSegments().get(1) + ")");
                 break;
 
@@ -444,7 +412,7 @@ public class SmsProvider extends ContentProvider {
                     return null;
                 }
 
-                qb.setTables(smsTable);
+                constructQueryForAllSms(qb, smsTable, canReadRestrictedMessages);
                 appendWhere(qb, "thread_id = " + threadID);
                 break;
 
@@ -557,22 +525,6 @@ public class SmsProvider extends ContentProvider {
                 return ret;
             }
 
-            case SMS_ALL_ICC1:
-                return getAllMessagesFromIcc(SubscriptionManager.getSubId(SLOT1)[0]);
-
-            case SMS_ICC1:
-                String messageIndexIcc1 = url.getPathSegments().get(MESSAGE_ID);
-                return getSingleMessageFromIcc(SubscriptionManager.getSubId(SLOT1)[0],
-                    Integer.parseInt(messageIndexIcc1));
-
-            case SMS_ALL_ICC2:
-                return getAllMessagesFromIcc(SubscriptionManager.getSubId(SLOT2)[0]);
-
-            case SMS_ICC2:
-                String messageIndexIcc2 = url.getPathSegments().get(MESSAGE_ID);
-                return getSingleMessageFromIcc(SubscriptionManager.getSubId(SLOT2)[0],
-                    Integer.parseInt(messageIndexIcc2));
-
             default:
                 Log.e(TAG, "Invalid request: " + url);
                 return null;
@@ -585,7 +537,7 @@ public class SmsProvider extends ContentProvider {
             // Filter SMS based on subId and emergency numbers.
             selectionBySubIds = ProviderUtil.getSelectionBySubIds(getContext(),
                     callerUserHandle, getFirstTableName(qb));
-            if (hasCalling() && qb.getTables().equals(smsTable)) {
+            if (!isNonPrivilegedApp && hasCalling() && qb.getTables().equals(smsTable)) {
                 selectionByEmergencyNumbers = ProviderUtil
                         .getSelectionByEmergencyNumbers(getContext());
             }
@@ -671,11 +623,7 @@ public class SmsProvider extends ContentProvider {
     }
 
     private static void appendWhere(SQLiteQueryBuilder qb, String where) {
-        if (Flags.secureAccessToRestrictedRcsMessages()) {
-            qb.appendWhereStandalone(where);
-        } else {
-            qb.appendWhere(where);
-        }
+        qb.appendWhereStandalone(where);
     }
 
     private SQLiteOpenHelper getDBOpenHelper(int match) {
@@ -686,7 +634,7 @@ public class SmsProvider extends ContentProvider {
         return mCeOpenHelper;
     }
 
-    private Object[] convertIccToSms(SmsMessage message, int id, int subId) {
+    private Object[] convertIccToSms(SmsMessage message, int id) {
         int statusOnIcc = message.getStatusOnIcc();
         int type = Sms.MESSAGE_TYPE_ALL;
         switch (statusOnIcc) {
@@ -729,7 +677,7 @@ public class SmsProvider extends ContentProvider {
 
         // N.B.: These calls must appear in the same order as the
         // columns appear in ICC_COLUMNS.
-        Object[] row = new Object[14];
+        Object[] row = new Object[13];
         row[0] = message.getServiceCenterAddress();
         row[1] = address;
         row[2] = String.valueOf(message.getMessageClass());
@@ -743,7 +691,6 @@ public class SmsProvider extends ContentProvider {
         row[10] = 0;      // locked
         row[11] = NO_ERROR_CODE;
         row[12] = id;
-        row[13] = subId;
         return row;
     }
 
@@ -765,7 +712,7 @@ public class SmsProvider extends ContentProvider {
         long token = Binder.clearCallingIdentity();
         try {
             // getMessagesFromIcc() returns a zero-based list of valid messages in the ICC.
-            messages = SmsManager.getSmsManagerForSubscriptionId(subId).getMessagesFromIcc();
+            messages = smsManager.getMessagesFromIcc();
         } finally {
             Binder.restoreCallingIdentity(token);
         }
@@ -775,7 +722,7 @@ public class SmsProvider extends ContentProvider {
             SmsMessage message = messages.get(i);
             if (message != null && message.getIndexOnIcc() == messageIndex) {
                 MatrixCursor cursor = new MatrixCursor(ICC_COLUMNS, 1);
-                cursor.addRow(convertIccToSms(message, 0, subId));
+                cursor.addRow(convertIccToSms(message, 0));
                 return cursor;
             }
         }
@@ -801,8 +748,7 @@ public class SmsProvider extends ContentProvider {
         long token = Binder.clearCallingIdentity();
         try {
             // getMessagesFromIcc() returns a zero-based list of valid messages in the ICC.
-            messages = SmsManager.getSmsManagerForSubscriptionId(subId)
-                    .getMessagesFromIcc();
+            messages = smsManager.getMessagesFromIcc();
         } finally {
             Binder.restoreCallingIdentity(token);
         }
@@ -812,7 +758,7 @@ public class SmsProvider extends ContentProvider {
         for (int i = 0; i < count; i++) {
             SmsMessage message = messages.get(i);
             if (message != null) {
-                cursor.addRow(convertIccToSms(message, i, subId));
+                cursor.addRow(convertIccToSms(message, i));
             }
         }
         return cursor;
@@ -931,6 +877,7 @@ public class SmsProvider extends ContentProvider {
     @Override
     public Uri insert(Uri url, ContentValues initialValues) {
         long startTime = SystemClock.elapsedRealtime();
+        initialValues = normalizeKeys(initialValues);
         Uri result = null;
         try {
             result = insertInternal(url, initialValues);
@@ -1022,6 +969,10 @@ public class SmsProvider extends ContentProvider {
                 break;
 
             case SMS_RAW_MESSAGE:
+                if (!isCallerSystemOrPhone(callerUid)) {
+                    Log.w(TAG, "insertInner: raw table insertion rejected for non-system/phone caller: " + callerPkg);
+                    return null;
+                }
                 table = "raw";
                 break;
 
@@ -1038,8 +989,6 @@ public class SmsProvider extends ContentProvider {
                 break;
 
             case SMS_ALL_ICC:
-                return insertMessageIntoIcc(url, initialValues);
-
             case SMS_ALL_ICC_SUBID:
                 int subId;
                 if (match == SMS_ALL_ICC) {
@@ -1092,6 +1041,15 @@ public class SmsProvider extends ContentProvider {
                 return null;
         }
 
+        Long personId = null;
+        if (type == Sms.MESSAGE_TYPE_INBOX) {
+            String address = initialValues != null ? initialValues.getAsString(Sms.ADDRESS) : null;
+            Long person = initialValues != null ? initialValues.getAsLong(Sms.PERSON) : null;
+            if (person == null && !TextUtils.isEmpty(address)) {
+                personId = lookupPerson(address);
+            }
+        }
+
         SQLiteDatabase db = getWritableDatabase(match);
         SQLiteOpenHelper sqLiteOpenHelper = getDBOpenHelper(match);
         if (sqLiteOpenHelper instanceof MmsSmsDatabaseHelper) {
@@ -1099,26 +1057,23 @@ public class SmsProvider extends ContentProvider {
                     callerPkg + ";SmsProvider.insert;" + url, false);
         }
 
+        if (initialValues == null) {
+            values = new ContentValues(1);
+        } else {
+            values = new ContentValues(initialValues);
+        }
+
         String possibleOtpMessage = null;
         if (table.equals(TABLE_SMS)) {
             boolean addDate = false;
             boolean addType = false;
 
-            // Make sure that the date and type are set
-            if (initialValues == null) {
-                values = new ContentValues(1);
+            if (!values.containsKey(Sms.DATE)) {
                 addDate = true;
+            }
+
+            if (!values.containsKey(Sms.TYPE)) {
                 addType = true;
-            } else {
-                values = new ContentValues(initialValues);
-
-                if (!initialValues.containsKey(Sms.DATE)) {
-                    addDate = true;
-                }
-
-                if (!initialValues.containsKey(Sms.TYPE)) {
-                    addType = true;
-                }
             }
 
             if (addDate) {
@@ -1129,12 +1084,10 @@ public class SmsProvider extends ContentProvider {
                 values.put(Sms.TYPE, Integer.valueOf(type));
             }
 
-            if (Flags.secureAccessToRestrictedRcsMessages()) {
-                final boolean canWriteRestrictedMessages = ProviderUtil.canWriteRestrictedMessages(
-                        getContext(), callerPkg, callerUid);
-                ReadRestriction.setReadRestrictionValueOnInsert(getContext(), values, callerPkg,
-                        canWriteRestrictedMessages);
-            }
+            final boolean canWriteRestrictedMessages = ProviderUtil.canWriteRestrictedMessages(
+                    getContext(), callerPkg, callerUid);
+            ReadRestriction.setReadRestrictionValueOnInsert(getContext(), values, callerPkg,
+                    canWriteRestrictedMessages);
 
             // thread_id
             Long threadId = values.getAsLong(Sms.THREAD_ID);
@@ -1172,28 +1125,8 @@ public class SmsProvider extends ContentProvider {
                 }
                 values.put(Telephony.Sms.CONTAINS_OTP, otpType);
 
-                // Look up the person if not already filled in.
-                if ((values.getAsLong(Sms.PERSON) == null) && (!TextUtils.isEmpty(address))) {
-                    Cursor cursor = null;
-                    Uri uri = Uri.withAppendedPath(Contacts.Phones.CONTENT_FILTER_URL,
-                            Uri.encode(address));
-                    try {
-                        cursor = getContext().getContentResolver().query(
-                                uri,
-                                CONTACT_QUERY_PROJECTION,
-                                null, null, null);
-
-                        if (cursor != null && cursor.moveToFirst()) {
-                            Long id = Long.valueOf(cursor.getLong(PERSON_ID_COLUMN));
-                            values.put(Sms.PERSON, id);
-                        }
-                    } catch (Exception ex) {
-                        Log.e(TAG, "insert: query contact uri " + uri + " caught ", ex);
-                    } finally {
-                        if (cursor != null) {
-                            cursor.close();
-                        }
-                    }
+                if (personId != null) {
+                    values.put(Sms.PERSON, personId);
                 }
             } else {
                 // Mark all non-inbox messages read.
@@ -1205,12 +1138,6 @@ public class SmsProvider extends ContentProvider {
                 // set CREATOR using the truth on caller.
                 // Note: Inferring package name from UID may include unrelated package names
                 values.put(Sms.CREATOR, callerPkg);
-            }
-        } else {
-            if (initialValues == null) {
-                values = new ContentValues(1);
-            } else {
-                values = initialValues;
             }
         }
 
@@ -1228,20 +1155,19 @@ public class SmsProvider extends ContentProvider {
         }
 
 
-        if (table.equals(TABLE_SMS)) {
-            // Get destination address from values
-            String address = "";
-            if (values.containsKey(Sms.ADDRESS)) {
-                address = values.getAsString(Sms.ADDRESS);
-            }
+        // Get destination address from values
+        String address = "";
+        if (values.containsKey(Sms.ADDRESS)) {
+            address = values.getAsString(Sms.ADDRESS);
+        }
 
-            if (subId != SubscriptionManager.INVALID_SUBSCRIPTION_ID
-                    && !TelephonyPermissions.checkSubscriptionAssociatedWithUser(getContext(),
-                    subId, callerUserHandle, address)) {
-                TelephonyUtils.showSwitchToManagedProfileDialogIfAppropriate(getContext(),
-                        subId, callerUid, callerPkg);
-                return null;
-            }
+        if (subId != SubscriptionManager.INVALID_SUBSCRIPTION_ID
+                && !TelephonyPermissions.checkSubscriptionAssociatedWithUser(getContext(),
+                subId, callerUserHandle, address)) {
+            Log.w(TAG, "insertInner: subscription check failed for table " + table + ", subId " + subId);
+            TelephonyUtils.showSwitchToManagedProfileDialogIfAppropriate(getContext(),
+                    subId, callerUid, callerPkg);
+            return null;
         }
 
         rowID = db.insert(table, "body", values);
@@ -1262,7 +1188,7 @@ public class SmsProvider extends ContentProvider {
             db.insert(TABLE_WORDS, Telephony.MmsSms.WordsTable.INDEXED_TEXT, cv);
         }
         if (rowID > 0) {
-            if (Flags.secureAccessToRestrictedRcsMessages() && table == TABLE_SMS) {
+            if (table == TABLE_SMS) {
                 ReadRestrictionStatsLogger.getInstance().onMessageInserted(
                     ReadRestrictionStatsLogger.ContentProvider.SMS,
                     callerUid, ProviderUtil.isMessageReadRestricted(values));
@@ -1290,339 +1216,6 @@ public class SmsProvider extends ContentProvider {
         }
 
         return null;
-    }
-
-    private Uri insertMessageIntoIcc(Uri uri, ContentValues values) {
-        if (values == null) {
-            return Uri.withAppendedPath(uri, INSERT_SMS_INTO_ICC_FAIL);
-        }
-        int subId = values.getAsInteger(PhoneConstants.SUBSCRIPTION_KEY);
-        String address = values.getAsString(Sms.ADDRESS);
-        String message = values.getAsString(Sms.BODY);
-        int boxId = values.getAsInteger(SMS_BOX_ID);
-        long timestamp = values.getAsLong(Sms.DATE);
-        byte pdu[] = null;
-        int status;
-        if (Sms.isOutgoingFolder(boxId)) {
-            pdu = SmsMessage.getSubmitPdu(null, address, message, false, subId).encodedMessage;
-            status = SmsManager.STATUS_ON_ICC_SENT;
-        } else {
-            pdu = getDeliveryPdu(null, address, message, timestamp, subId);
-            status = SmsManager.STATUS_ON_ICC_READ;
-        }
-        boolean result = SmsManager.getSmsManagerForSubscriptionId(subId).copyMessageToIcc(null,
-                pdu, status);
-        return Uri.withAppendedPath(uri,
-                (result ? INSERT_SMS_INTO_ICC_SUCCESS : INSERT_SMS_INTO_ICC_FAIL));
-    }
-
-    /**
-     * Generate a Delivery PDU byte array. see getSubmitPdu for reference.
-     */
-    public static byte[] getDeliveryPdu(String scAddress, String destinationAddress, String message,
-            long date, int subscription) {
-        if (isCdmaPhone(subscription)) {
-            return getCdmaDeliveryPdu(scAddress, destinationAddress, message, date);
-        } else {
-            return getGsmDeliveryPdu(scAddress, destinationAddress, message, date, null,
-                    ENCODING_UNKNOWN);
-        }
-    }
-
-    private static boolean isCdmaPhone(int subscription) {
-        boolean isCdma = false;
-        int activePhone = TelephonyManager.getDefault().getCurrentPhoneType(subscription);
-        if (TelephonyManager.PHONE_TYPE_CDMA == activePhone) {
-            isCdma = true;
-        }
-        return isCdma;
-    }
-
-    public static byte[] getCdmaDeliveryPdu(String scAddress, String destinationAddress,
-            String message, long date) {
-        // Perform null parameter checks.
-        if (message == null || destinationAddress == null) {
-            Log.d(TAG, "getCDMADeliveryPdu,message =null");
-            return null;
-        }
-
-        // according to submit pdu encoding as written in privateGetSubmitPdu
-
-        // MTI = SMS-DELIVERY, UDHI = header != null
-        byte[] header = null;
-        byte mtiByte = (byte) (0x00 | (header != null ? 0x40 : 0x00));
-        ByteArrayOutputStream headerStream = getDeliveryPduHeader(destinationAddress, mtiByte);
-
-        ByteArrayOutputStream byteStream = new ByteArrayOutputStream(MAX_USER_DATA_BYTES + 40);
-
-        DataOutputStream dos = new DataOutputStream(byteStream);
-        // int status,Status of message. See TS 27.005 3.1, "<stat>"
-
-        /* 0 = "REC UNREAD" */
-        /* 1 = "REC READ" */
-        /* 2 = "STO UNSENT" */
-        /* 3 = "STO SENT" */
-
-        try {
-            // int uTeleserviceID;
-            int uTeleserviceID = 0; //.TELESERVICE_CT_WAP;// int
-            dos.writeInt(uTeleserviceID);
-
-            // unsigned char bIsServicePresent
-            byte bIsServicePresent = 0;// byte
-            dos.writeInt(bIsServicePresent);
-
-            // uServicecategory
-            int uServicecategory = 0;// int
-            dos.writeInt(uServicecategory);
-
-            // RIL_CDMA_SMS_Address
-            // digit_mode
-            // number_mode
-            // number_type
-            // number_plan
-            // number_of_digits
-            // digits[]
-            CdmaSmsAddress destAddr = CdmaSmsAddress.parse(PhoneNumberUtils
-                    .cdmaCheckAndProcessPlusCode(destinationAddress));
-            if (destAddr == null)
-                return null;
-            dos.writeByte(destAddr.digitMode);// int
-            dos.writeByte(destAddr.numberMode);// int
-            dos.writeByte(destAddr.ton);// int
-            Log.d(TAG, "message type=" + destAddr.ton + "destination add=" + destinationAddress
-                    + "message=" + message);
-            dos.writeByte(destAddr.numberPlan);// int
-            dos.writeByte(destAddr.numberOfDigits);// byte
-            dos.write(destAddr.origBytes, 0, destAddr.origBytes.length); // digits
-
-            // RIL_CDMA_SMS_Subaddress
-            // Subaddress is not supported.
-            dos.writeByte(0); // subaddressType int
-            dos.writeByte(0); // subaddr_odd byte
-            dos.writeByte(0); // subaddr_nbr_of_digits byte
-
-            SmsHeader smsHeader = new SmsHeader().fromByteArray(headerStream.toByteArray());
-            UserData uData = new UserData();
-            uData.payloadStr = message;
-            // uData.userDataHeader = smsHeader;
-            uData.msgEncodingSet = true;
-            uData.msgEncoding = UserData.ENCODING_UNICODE_16;
-
-            BearerData bearerData = new BearerData();
-            bearerData.messageType = BearerData.MESSAGE_TYPE_DELIVER;
-
-            bearerData.deliveryAckReq = false;
-            bearerData.userAckReq = false;
-            bearerData.readAckReq = false;
-            bearerData.reportReq = false;
-
-            bearerData.userData = uData;
-
-            byte[] encodedBearerData = BearerData.encode(bearerData);
-            if (null != encodedBearerData) {
-                // bearer data len
-                dos.writeByte(encodedBearerData.length);// int
-                Log.d(TAG, "encodedBearerData length=" + encodedBearerData.length);
-
-                // aBearerData
-                dos.write(encodedBearerData, 0, encodedBearerData.length);
-            } else {
-                dos.writeByte(0);
-            }
-
-        } catch (IOException e) {
-            Log.e(TAG, "Error writing dos", e);
-        } finally {
-            try {
-                if (null != byteStream) {
-                    byteStream.close();
-                }
-
-                if (null != dos) {
-                    dos.close();
-                }
-
-                if (null != headerStream) {
-                    headerStream.close();
-                }
-            } catch (IOException e) {
-                Log.e(TAG, "Error close dos", e);
-            }
-        }
-
-        return byteStream.toByteArray();
-    }
-
-    /**
-     * Generate a Delivery PDU byte array. see getSubmitPdu for reference.
-     */
-    public static byte[] getGsmDeliveryPdu(String scAddress, String destinationAddress,
-            String message, long date, byte[] header, int encoding) {
-        // Perform null parameter checks.
-        if (message == null || destinationAddress == null) {
-            return null;
-        }
-
-        // MTI = SMS-DELIVERY, UDHI = header != null
-        byte mtiByte = (byte)(0x00 | (header != null ? 0x40 : 0x00));
-        ByteArrayOutputStream bo = getDeliveryPduHeader(destinationAddress, mtiByte);
-        // User Data (and length)
-        byte[] userData;
-        if (encoding == ENCODING_UNKNOWN) {
-            // First, try encoding it with the GSM alphabet
-            encoding = ENCODING_7BIT;
-        }
-        try {
-            if (encoding == ENCODING_7BIT) {
-                userData = GsmAlphabet.stringToGsm7BitPackedWithHeader(message, header, 0, 0);
-            } else { //assume UCS-2
-                try {
-                    userData = encodeUCS2(message, header);
-                } catch (UnsupportedEncodingException uex) {
-                    Log.e("GSM", "Implausible UnsupportedEncodingException ",
-                            uex);
-                    return null;
-                }
-            }
-        } catch (EncodeException ex) {
-            // Encoding to the 7-bit alphabet failed. Let's see if we can
-            // encode it as a UCS-2 encoded message
-            try {
-                userData = encodeUCS2(message, header);
-                encoding = ENCODING_16BIT;
-            } catch (UnsupportedEncodingException uex) {
-                Log.e("GSM", "Implausible UnsupportedEncodingException ",
-                            uex);
-                return null;
-            }
-        }
-
-        if (encoding == ENCODING_7BIT) {
-            if ((0xff & userData[0]) > MAX_USER_DATA_SEPTETS) {
-                // Message too long
-                return null;
-            }
-            bo.write(0x00);
-        } else { //assume UCS-2
-            if ((0xff & userData[0]) > MAX_USER_DATA_BYTES) {
-                // Message too long
-                return null;
-            }
-            // TP-Data-Coding-Scheme
-            // Class 3, UCS-2 encoding, uncompressed
-            bo.write(0x0b);
-        }
-        byte[] timestamp = getTimestamp(date);
-        bo.write(timestamp, 0, timestamp.length);
-
-        bo.write(userData, 0, userData.length);
-        return bo.toByteArray();
-    }
-
-    private static ByteArrayOutputStream getDeliveryPduHeader(
-            String destinationAddress, byte mtiByte) {
-        ByteArrayOutputStream bo = new ByteArrayOutputStream(
-                MAX_USER_DATA_BYTES + 40);
-        bo.write(mtiByte);
-
-        byte[] daBytes;
-        daBytes = PhoneNumberUtils.networkPortionToCalledPartyBCD(destinationAddress);
-
-        if (daBytes == null) {
-            Log.d(TAG, "The number can not convert to BCD, it's an An alphanumeric address, " +
-                    "destinationAddress = " + destinationAddress);
-            // Convert address to GSM 7 bit packed bytes.
-            try {
-                byte[] numberdata = GsmAlphabet
-                        .stringToGsm7BitPacked(destinationAddress);
-                // Get the real address data
-                byte[] addressData = new byte[numberdata.length - 1];
-                System.arraycopy(numberdata, 1, addressData, 0, addressData.length);
-
-                daBytes = new byte[addressData.length + OFFSET_ADDRESS_VALUE];
-                // Get the address length
-                int addressLen = numberdata[0];
-                daBytes[OFFSET_ADDRESS_LENGTH] = (byte) ((addressLen * 7 % 4 != 0 ?
-                        addressLen * 7 / 4 + 1 : addressLen * 7 / 4));
-                // Set address type to Alphanumeric according to 3GPP TS 23.040 [9.1.2.5]
-                daBytes[OFFSET_TOA] = (byte) 0xd0;
-                System.arraycopy(addressData, 0, daBytes, OFFSET_ADDRESS_VALUE, addressData.length);
-            } catch (Exception e) {
-                Log.e(TAG, "Exception when encoding to 7 bit data.");
-            }
-        } else {
-            // destination address length in BCD digits, ignoring TON byte and pad
-            // TODO Should be better.
-            bo.write((daBytes.length - 1) * 2
-                    - ((daBytes[daBytes.length - 1] & 0xf0) == 0xf0 ? 1 : 0));
-        }
-
-        // destination address
-        bo.write(daBytes, 0, daBytes.length);
-
-        // TP-Protocol-Identifier
-        bo.write(0);
-        return bo;
-    }
-
-    private static byte[] encodeUCS2(String message, byte[] header)
-        throws UnsupportedEncodingException {
-        byte[] userData, textPart;
-        textPart = message.getBytes("utf-16be");
-
-        if (header != null) {
-            // Need 1 byte for UDHL
-            userData = new byte[header.length + textPart.length + 1];
-
-            userData[0] = (byte)header.length;
-            System.arraycopy(header, 0, userData, 1, header.length);
-            System.arraycopy(textPart, 0, userData, header.length + 1, textPart.length);
-        }
-        else {
-            userData = textPart;
-        }
-        byte[] ret = new byte[userData.length+1];
-        ret[0] = (byte) (userData.length & 0xff );
-        System.arraycopy(userData, 0, ret, 1, userData.length);
-        return ret;
-    }
-
-    private static byte[] getTimestamp(long time) {
-        // See TS 23.040 9.2.3.11
-        byte[] timestamp = new byte[TIMESTAMP_LENGTH];
-        SimpleDateFormat sdf = new SimpleDateFormat("yyMMddkkmmss:Z", Locale.US);
-        String[] date = sdf.format(time).split(":");
-        // generate timezone value
-        String timezone = date[date.length - 1];
-        String signMark = timezone.substring(0, 1);
-        int hour = Integer.parseInt(timezone.substring(1, 3));
-        int min = Integer.parseInt(timezone.substring(3));
-        int timezoneValue = hour * 4 + min / 15;
-        // append timezone value to date[0] (time string)
-        String timestampStr = date[0] + timezoneValue;
-
-        int digitCount = 0;
-        for (int i = 0; i < timestampStr.length(); i++) {
-            char c = timestampStr.charAt(i);
-            int shift = ((digitCount & 0x01) == 1) ? 4 : 0;
-            timestamp[(digitCount >> 1)] |= (byte)((charToBCD(c) & 0x0F) << shift);
-            digitCount++;
-        }
-
-        if (signMark.equals("-")) {
-            timestamp[timestamp.length - 1] = (byte) (timestamp[timestamp.length - 1] | 0x08);
-        }
-
-        return timestamp;
-    }
-
-    private static int charToBCD(char c) {
-        if (c >= '0' && c <= '9') {
-            return c - '0';
-        } else {
-            throw new RuntimeException ("invalid char for BCD " + c);
-        }
     }
 
     private boolean isSupportedType(int messageType) {
@@ -1799,8 +1392,19 @@ public class SmsProvider extends ContentProvider {
 
     /** Internal implementation of the database operation. */
     public int deleteInternal(Uri url, String where, String[] whereArgs) {
+        try {
+            SqlQueryChecker.checkSelection(where);
+        } catch (IllegalArgumentException e) {
+            Log.w(TAG, "Delete rejected: " + e.getMessage());
+            return 0;
+        }
         final UserHandle callerUserHandle = Binder.getCallingUserHandle();
         final int callerUid = Binder.getCallingUid();
+        final String callingPackage = getCallingPackage();
+        // Check if the caller is a non-privileged app (not system/phone, and not default SMS app)
+        // which has restricted access to the SMS provider.
+        final boolean isNonPrivilegedApp = ProviderUtil.isAccessRestricted(
+                getContext(), callingPackage, callerUid);
         final long token = Binder.clearCallingIdentity();
 
         String selectionBySubIds = null;
@@ -1809,7 +1413,7 @@ public class SmsProvider extends ContentProvider {
             // Filter SMS based on subId and emergency numbers.
             selectionBySubIds = ProviderUtil.getSelectionBySubIds(getContext(),
                     callerUserHandle, TABLE_SMS);
-            if (hasCalling()) {
+            if (!isNonPrivilegedApp && hasCalling()) {
                 selectionByEmergencyNumbers = ProviderUtil
                         .getSelectionByEmergencyNumbers(getContext());
             }
@@ -1819,10 +1423,8 @@ public class SmsProvider extends ContentProvider {
 
         // The delete operation is already restricted to WRITE_SMS permission, so we don't need
         // further restriction for deleting restricted messages.
-        if (Flags.secureAccessToRestrictedRcsMessages()) {
-            SqlQueryChecker.checkQueryForForbiddenColumns(/* projection= */ null, where,
-                    /* sortOrder= */ null, TAG);
-        }
+        SqlQueryChecker.checkQueryForForbiddenColumns(/* projection= */ null, where,
+                /* sortOrder= */ null, TAG);
 
         String filter = "";
         if (selectionBySubIds == null && selectionByEmergencyNumbers == null) {
@@ -1835,7 +1437,7 @@ public class SmsProvider extends ContentProvider {
                     selectionByEmergencyNumbers : selectionBySubIds;
         }
 
-        int count;
+        int count = 0;
         int match = sURLMatcher.match(url);
         SQLiteDatabase db = getWritableDatabase(match);
         String debugMessage = getCallingPackage() + ";SmsProvider.delete;" + url;
@@ -1850,7 +1452,7 @@ public class SmsProvider extends ContentProvider {
         switch (match) {
             case SMS_ALL:
                 if (filter == null) {
-                    // No subscriptions associated with user and no emergency numbers, return 0.
+                    // No subscriptions associated with user
                     return 0;
                 }
                 where = DatabaseUtils.concatenateWhere(where, filter);
@@ -1862,9 +1464,17 @@ public class SmsProvider extends ContentProvider {
                 break;
 
             case SMS_ALL_ID:
+                if (filter == null) {
+                    // No subscriptions associated with user
+                    return 0;
+                }
                 try {
                     int message_id = Integer.parseInt(url.getPathSegments().get(0));
-                    count = MmsSmsDatabaseHelper.deleteOneSms(db, message_id);
+                    String whereClause = DatabaseUtils.concatenateWhere(
+                            "_id=" + message_id, filter);
+                    if (DatabaseUtils.queryNumEntries(db, TABLE_SMS, whereClause) > 0) {
+                        count = MmsSmsDatabaseHelper.deleteOneSms(db, message_id);
+                    }
                 } catch (Exception e) {
                     throw new IllegalArgumentException(
                         "Bad message id: " + url.getPathSegments().get(0));
@@ -1893,7 +1503,24 @@ public class SmsProvider extends ContentProvider {
                 MmsSmsDatabaseHelper.updateThread(db, threadID);
                 break;
 
-            case SMS_RAW_MESSAGE:
+            case SMS_RAW_MESSAGE: {
+                if (!isCallerSystemOrPhone(callerUid)) {
+                    Log.w(TAG, "deleteInternal: raw table deletion rejected for non-system/phone caller: " + callingPackage);
+                    return 0;
+                }
+                final long rawToken = Binder.clearCallingIdentity();
+                String rawFilter = null;
+                try {
+                    rawFilter = ProviderUtil.getSelectionBySubIds(getContext(),
+                            callerUserHandle, TABLE_RAW);
+                } finally {
+                    Binder.restoreCallingIdentity(rawToken);
+                }
+                if (rawFilter == null) {
+                    return 0;
+                }
+                where = DatabaseUtils.concatenateWhere(where, rawFilter);
+
                 ContentValues cv = new ContentValues();
                 cv.put("deleted", 1);
                 count = db.update(TABLE_RAW, cv, where, whereArgs);
@@ -1902,14 +1529,33 @@ public class SmsProvider extends ContentProvider {
                 }
                 notifyIfNotDefault = false;
                 break;
+            }
 
-            case SMS_RAW_MESSAGE_PERMANENT_DELETE:
+            case SMS_RAW_MESSAGE_PERMANENT_DELETE: {
+                if (!isCallerSystemOrPhone(callerUid)) {
+                    Log.w(TAG, "deleteInternal: raw table permanent deletion rejected for non-system/phone caller: " + callingPackage);
+                    return 0;
+                }
+                final long rawToken = Binder.clearCallingIdentity();
+                String rawFilter = null;
+                try {
+                    rawFilter = ProviderUtil.getSelectionBySubIds(getContext(),
+                            callerUserHandle, TABLE_RAW);
+                } finally {
+                    Binder.restoreCallingIdentity(rawToken);
+                }
+                if (rawFilter == null) {
+                    return 0;
+                }
+                where = DatabaseUtils.concatenateWhere(where, rawFilter);
+
                 count = db.delete(TABLE_RAW, where, whereArgs);
                 if (Log.isLoggable(TAG, Log.VERBOSE)) {
                     Log.d(TAG, "delete: num rows permanently deleted in raw table: " + count);
                 }
                 notifyIfNotDefault = false;
                 break;
+            }
 
             case SMS_STATUS_PENDING:
                 if (selectionBySubIds == null) {
@@ -1989,16 +1635,6 @@ public class SmsProvider extends ContentProvider {
                 return success ? 1 : 0; // return deleted count
             }
 
-            case SMS_ICC1:
-                String messageIndexIcc1 = url.getPathSegments().get(MESSAGE_ID);
-                return deleteMessageFromIcc(SubscriptionManager.getSubId(SLOT1)[0],
-                    Integer.parseInt(messageIndexIcc1)) ? 1 : 0;
-
-            case SMS_ICC2:
-                String messageIndexIcc2 = url.getPathSegments().get(MESSAGE_ID);
-                return deleteMessageFromIcc(SubscriptionManager.getSubId(SLOT2)[0],
-                    Integer.parseInt(messageIndexIcc2)) ? 1 : 0;
-
             default:
                 throw new IllegalArgumentException("Unknown URL");
         }
@@ -2066,6 +1702,7 @@ public class SmsProvider extends ContentProvider {
     @Override
     public int update(Uri url, ContentValues values, String where, String[] whereArgs) {
         long startTime = SystemClock.elapsedRealtime();
+        values = normalizeKeys(values);
         int result = 0;
         try {
             result = updateInternal(url, values, where, whereArgs);
@@ -2090,6 +1727,12 @@ public class SmsProvider extends ContentProvider {
 
     /** Internal implementation of the database operation. */
     public int updateInternal(Uri url, ContentValues values, String where, String[] whereArgs) {
+        try {
+            SqlQueryChecker.checkSelection(where);
+        } catch (IllegalArgumentException e) {
+            Log.w(TAG, "Update rejected: " + e.getMessage());
+            return 0;
+        }
         final int callerUid = Binder.getCallingUid();
         final UserHandle callerUserHandle = Binder.getCallingUserHandle();
         final String callerPkg = getCallingPackage();
@@ -2104,10 +1747,8 @@ public class SmsProvider extends ContentProvider {
             ((MmsSmsDatabaseHelper) sqLiteOpenHelper).addDatabaseOpeningDebugLog(
                     callerPkg + ";SmsProvider.update;" + url, false);
         }
-        if (Flags.secureAccessToRestrictedRcsMessages()) {
-            SqlQueryChecker.checkQueryForForbiddenColumns(/* projection= */ null, where,
-                    /* sortOrder= */ null, TAG);
-        }
+        SqlQueryChecker.checkQueryForForbiddenColumns(/* projection= */ null, where,
+                /* sortOrder= */ null, TAG);
         if (callerUid != Process.myUid() && values.containsKey(Telephony.Sms.CONTAINS_OTP)) {
             // Apps are not allowed to update the CONTAINS_OTP column directly
             values.remove(Telephony.Sms.CONTAINS_OTP);
@@ -2174,12 +1815,14 @@ public class SmsProvider extends ContentProvider {
             values.remove(Sms.CREATOR);
         }
 
-        if (Flags.secureAccessToRestrictedRcsMessages()) {
-            final boolean canWriteRestrictedMessages = ProviderUtil.canWriteRestrictedMessages(
-                        getContext(), callerPkg, callerUid);
-            ReadRestriction.setReadRestrictionValueOnUpdate(values, canWriteRestrictedMessages);
-        }
+        final boolean canWriteRestrictedMessages = ProviderUtil.canWriteRestrictedMessages(
+                    getContext(), callerPkg, callerUid);
+        ReadRestriction.setReadRestrictionValueOnUpdate(values, canWriteRestrictedMessages);
 
+        // Check if the caller is a non-privileged app (not system/phone, and not default SMS app)
+        // which has restricted access to the SMS provider.
+        final boolean isNonPrivilegedApp = ProviderUtil.isAccessRestricted(
+                getContext(), callerPkg, callerUid);
         final long token = Binder.clearCallingIdentity();
         String selectionBySubIds = null;
         String selectionByEmergencyNumbers = null;
@@ -2187,7 +1830,7 @@ public class SmsProvider extends ContentProvider {
             // Filter SMS based on subId and emergency numbers.
             selectionBySubIds = ProviderUtil.getSelectionBySubIds(getContext(),
                     callerUserHandle, table);
-            if (table.equals(TABLE_SMS)) {
+            if (!isNonPrivilegedApp && table.equals(TABLE_SMS)) {
                 selectionByEmergencyNumbers = ProviderUtil
                         .getSelectionByEmergencyNumbers(getContext());
             }
@@ -2219,8 +1862,7 @@ public class SmsProvider extends ContentProvider {
 
         where = DatabaseUtils.concatenateWhere(where, extraWhere);
 
-        if (Flags.secureAccessToRestrictedRcsMessages()
-            && values.containsKey(ReadRestriction.READ_RESTRICTION_COLUMN_NAME)) {
+        if (values.containsKey(ReadRestriction.READ_RESTRICTION_COLUMN_NAME)) {
             count = ReadRestriction.performReadRestrictionDatabaseUpdate(
                 db, table, values, where, whereArgs);
             if (count > 0 && !ProviderUtil.isMessageReadRestricted(values)) {
@@ -2305,11 +1947,6 @@ public class SmsProvider extends ContentProvider {
     private static final int SMS_ALL_ICC_SUBID = 29;
     private static final int SMS_ICC_SUBID = 30;
 
-    private static final int SMS_ALL_ICC1 = 31;
-    private static final int SMS_ICC1 = 32;
-    private static final int SMS_ALL_ICC2 = 33;
-    private static final int SMS_ICC2 = 34;
-
     private static final UriMatcher sURLMatcher =
             new UriMatcher(UriMatcher.NO_MATCH);
 
@@ -2342,10 +1979,6 @@ public class SmsProvider extends ContentProvider {
         sURLMatcher.addURI("sms", "icc/#", SMS_ICC);
         sURLMatcher.addURI("sms", "icc_subId/#", SMS_ALL_ICC_SUBID);
         sURLMatcher.addURI("sms", "icc_subId/#/#", SMS_ICC_SUBID);
-        sURLMatcher.addURI("sms", "icc1", SMS_ALL_ICC1);
-        sURLMatcher.addURI("sms", "icc1/#", SMS_ICC1);
-        sURLMatcher.addURI("sms", "icc2", SMS_ALL_ICC2);
-        sURLMatcher.addURI("sms", "icc2/#", SMS_ICC2);
         //we keep these for not breaking old applications
         sURLMatcher.addURI("sms", "sim", SMS_ALL_ICC);
         sURLMatcher.addURI("sms", "sim/#", SMS_ICC);
@@ -2448,5 +2081,39 @@ public class SmsProvider extends ContentProvider {
             MmsSmsDatabaseHelper.updateThreads(db, selectionBySubIds, null);
             notifyChange(true, uri, getCallingPackage());
         }
+    }
+
+    /**
+     * Looks up the person ID associated with the given address from ContactsProvider.
+     * Uses modern ContactsContract API.
+     */
+    private Long lookupPerson(String address) {
+        if (TextUtils.isEmpty(address)) {
+            return null;
+        }
+        Cursor cursor = null;
+        Uri uri = Uri.withAppendedPath(
+                Contacts.Phones.CONTENT_FILTER_URL, Uri.encode(address));
+        long identityToken = Binder.clearCallingIdentity();
+        try {
+            cursor = getContext().getContentResolver().query(
+                    uri, CONTACT_QUERY_PROJECTION, null, null, null);
+            if (cursor != null && cursor.moveToFirst()) {
+                return cursor.getLong(PERSON_ID_COLUMN);
+            }
+        } catch (Exception ex) {
+            Log.e(TAG, "lookupPerson: query contact uri " + uri + " caught ", ex);
+        } finally {
+            if (cursor != null) {
+                cursor.close();
+            }
+            Binder.restoreCallingIdentity(identityToken);
+        }
+        return null;
+    }
+
+    @VisibleForTesting
+    protected boolean isCallerSystemOrPhone(int uid) {
+        return TelephonyPermissions.isSystemOrPhone(uid);
     }
 }

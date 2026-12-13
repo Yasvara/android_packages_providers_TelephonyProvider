@@ -67,4 +67,43 @@ public class SqlQueryCheckerTest {
         String[] projection = {"COUNT(*)", "MAX(date)", "MIN(date)", "SUM(_id)", "AVG(_id)"};
         SqlQueryChecker.checkQueryParametersForSubqueries(projection, null, null);
     }
+
+    @Test
+    public void testCheckSelection_validBalancedParentheses() {
+        SqlQueryChecker.checkSelection("thread_id=1");
+        SqlQueryChecker.checkSelection("(read=1)");
+        SqlQueryChecker.checkSelection("(read=1 AND seen=0)");
+        SqlQueryChecker.checkSelection(null);
+        SqlQueryChecker.checkSelection("");
+    }
+
+    @Test
+    public void testCheckSelection_invalidUnbalancedParentheses() {
+        assertThrows(IllegalArgumentException.class, () ->
+                SqlQueryChecker.checkSelection("1=1) OR (1=1"));
+        assertThrows(IllegalArgumentException.class, () ->
+                SqlQueryChecker.checkSelection(") OR (1=1"));
+        assertThrows(IllegalArgumentException.class, () ->
+                SqlQueryChecker.checkSelection("(read=1"));
+        assertThrows(
+                IllegalArgumentException.class, () -> SqlQueryChecker.checkSelection("((read=1)"));
+    }
+
+    @Test
+    public void testCheckQueryForForbiddenColumns_valid() {
+        String[] projection = {"_id", "body", "date"};
+        String selection = "thread_id=1";
+        String sortOrder = "date DESC";
+        SqlQueryChecker.checkQueryForForbiddenColumns(projection, selection, sortOrder, "TestTag");
+    }
+
+    @Test
+    public void testCheckQueryForForbiddenColumns_forbiddenColumn() {
+        String[] projection = {"read_restriction"};
+        assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                        SqlQueryChecker.checkQueryForForbiddenColumns(
+                                projection, null, null, "TestTag"));
+    }
 }
